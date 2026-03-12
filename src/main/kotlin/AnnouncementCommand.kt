@@ -18,10 +18,8 @@ import java.awt.Image as AwtImage
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
-import javax.imageio.ImageWriter
 import java.net.URL
 import java.time.Instant
 import java.time.ZoneId
@@ -63,6 +61,9 @@ object AnnouncementConfig : AutoSavePluginConfig("AnnouncementConfig") {
 
     @ValueDescription("是否使用转发消息模式发送公告（默认启用）")
     val useForwardMessage by value(true)
+
+    @ValueDescription("转发消息模式下每批最多包含的内容片段数")
+    val forwardBatchParts by value(20)
 }
 
 object AnnouncementCommand : SimpleCommand(
@@ -123,99 +124,106 @@ object AnnouncementCommand : SimpleCommand(
     private fun parseContent(rawContent: String?): List<ContentPart> {
         if (rawContent.isNullOrBlank()) return emptyList()
 
-        return if (AnnouncementConfig.preserveParagraphFormat) {
-            // 保留HTML段落格式
-            Jsoup.parse(rawContent).run {
-                val results = mutableListOf<ContentPart>()
-                select("p, img").forEach { element ->
-                    when (element.tagName()) {
-                        "p" -> {
-                            val text = element.text().trim()
-                            if (text.isNotBlank()) {
-                                results.add(ContentPart.Text(text))
-                            }
-                        }
-                        "img" -> {
-                            val src = element.attr("src")
-                            if (src.isNotBlank()) {
-                                results.add(ContentPart.ImageUrl(src))
-                            }
-                        }
+        val document = Jsoup.parse(rawContent)
+        val results = ArrayList<ContentPart>()
+
+        // 避免 select("p, img") 先构建完整 Elements 列表，直接遍历节点降低峰值内存
+        for (element in document.body().getAllElements()) {
+            when (element.tagName()) {
+                "p" -> {
+                    val text = if (AnnouncementConfig.preserveParagraphFormat) {
+                        element.text().trim()
+                    } else {
+                        element.text()
+                    }
+                    if (text.isNotBlank() || !AnnouncementConfig.preserveParagraphFormat) {
+                        results.add(ContentPart.Text(text))
                     }
                 }
-                results
-            }
-        } else {
-            // 原始解析方式
-            Jsoup.parse(rawContent).run {
-                select("p, img").mapNotNull { element ->
-                    when (element.tagName()) {
-                        "p" -> ContentPart.Text(element.text().trim())
-                        "img" -> element.attr("src").takeIf { it.isNotBlank() }?.let { ContentPart.ImageUrl(it) }
-                        else -> null
+                "img" -> {
+                    val src = element.attr("src")
+                    if (src.isNotBlank()) {
+                        results.add(ContentPart.ImageUrl(src))
                     }
                 }
             }
         }
+
+        return results
     }
 
-    // 图片压缩处理
-    private fun compressImage(imageBytes: ByteArray): ByteArray {
+    private fun toRgbImage(source: BufferedImage): BufferedImage {
+        if (source.type == BufferedImage.TYPE_INT_RGB) return source
+
+        val rgbImage = BufferedImage(source.width, source.height, BufferedImage.TYPE_INT_RGB)
+        val graphics = rgbImage.createGraphics()
+        graphics.drawImage(source, 0, 0, null)
+        graphics.dispose()
+        return rgbImage
+    }
+
+    private fun resizeToMaxDimension(source: BufferedImage, maxDim: Int): BufferedImage {
+        if (source.width <= maxDim && source.height <= maxDim) return source
+
+        val scale = minOf(maxDim.toFloat() / source.width, maxDim.toFloat() / source.height)
+        val newWidth = (source.width * scale).toInt().coerceAtLeast(1)
+        val newHeight = (source.height * scale).toInt().coerceAtLeast(1)
+
+        val resized = BufferedImage(newWidth, newHeight, BufferedImage.TYPE_INT_RGB)
+        val graphics = resized.createGraphics()
+        graphics.drawImage(source.getScaledInstance(newWidth, newHeight, AwtImage.SCALE_SMOOTH), 0, 0, null)
+        graphics.dispose()
+        return resized
+    }
+
+    // 通过 ImageReader 子采样减少解码峰值；仅在需要时生成压缩后的字节数组
+    private fun compressImageFromFile(imageFile: java.io.File): ByteArray? {
         return try {
-            val inputStream = ByteArrayInputStream(imageBytes)
-            val originalImage = ImageIO.read(inputStream) ?: return imageBytes
+            ImageIO.createImageInputStream(imageFile).use { input ->
+                if (input == null) return null
 
-            // 检查是否需要缩放
-            val width = originalImage.width
-            val height = originalImage.height
-            val maxDim = AnnouncementConfig.maxImageDimension
+                val readers = ImageIO.getImageReaders(input)
+                if (!readers.hasNext()) return null
 
-            val needsResize = width > maxDim || height > maxDim
+                val reader = readers.next()
+                try {
+                    reader.input = input
+                    val width = reader.getWidth(0)
+                    val height = reader.getHeight(0)
+                    val maxDim = AnnouncementConfig.maxImageDimension
 
-            val finalImage: BufferedImage = if (needsResize) {
-                // 计算缩放比例
-                val scale = minOf(maxDim.toFloat() / width, maxDim.toFloat() / height)
-                val newWidth = (width * scale).toInt()
-                val newHeight = (height * scale).toInt()
+                    val readParam = reader.defaultReadParam
+                    if (width > maxDim || height > maxDim) {
+                        val sampling = maxOf(width, height).toDouble().div(maxDim).toInt().coerceAtLeast(1)
+                        readParam.setSourceSubsampling(sampling, sampling, 0, 0)
+                    }
 
-                // 创建缩放后的图片
-                val scaledImage = BufferedImage(newWidth, newHeight, BufferedImage.TYPE_INT_RGB)
-                val graphics = scaledImage.createGraphics()
-                graphics.drawImage(
-                    originalImage.getScaledInstance(newWidth, newHeight, AwtImage.SCALE_SMOOTH),
-                    0, 0, null
-                )
-                graphics.dispose()
-                scaledImage
-            } else {
-                // 如果不需要缩放，转换为RGB格式以便压缩
-                val rgbImage = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
-                val graphics = rgbImage.createGraphics()
-                graphics.drawImage(originalImage, 0, 0, null)
-                graphics.dispose()
-                rgbImage
+                    val decoded = reader.read(0, readParam) ?: return null
+                    val resized = resizeToMaxDimension(decoded, maxDim)
+                    val finalImage = toRgbImage(resized)
+
+                    val outputStream = ByteArrayOutputStream()
+                    val writers = ImageIO.getImageWritersByFormatName("jpg")
+                    if (!writers.hasNext()) return null
+
+                    val writer = writers.next()
+                    val writeParam = writer.defaultWriteParam
+                    writeParam.compressionMode = ImageWriteParam.MODE_EXPLICIT
+                    writeParam.compressionQuality = AnnouncementConfig.jpegQuality
+
+                    ImageIO.createImageOutputStream(outputStream).use { ios ->
+                        writer.output = ios
+                        writer.write(null, javax.imageio.IIOImage(finalImage, null, null), writeParam)
+                    }
+                    writer.dispose()
+
+                    outputStream.toByteArray()
+                } finally {
+                    reader.dispose()
+                }
             }
-
-            // 压缩为JPEG
-            val outputStream = ByteArrayOutputStream()
-            val writers = ImageIO.getImageWritersByFormatName("jpg")
-            if (!writers.hasNext()) return imageBytes
-
-            val writer: ImageWriter = writers.next()
-            val writeParam = writer.defaultWriteParam
-            writeParam.compressionMode = ImageWriteParam.MODE_EXPLICIT
-            writeParam.compressionQuality = AnnouncementConfig.jpegQuality
-
-            ImageIO.createImageOutputStream(outputStream).use { ios ->
-                writer.output = ios
-                writer.write(null, javax.imageio.IIOImage(finalImage, null, null), writeParam)
-                writer.dispose()
-            }
-
-            outputStream.toByteArray()
         } catch (e: Exception) {
-            // 如果压缩失败，返回原始字节
-            imageBytes
+            null
         }
     }
 
@@ -227,21 +235,50 @@ object AnnouncementCommand : SimpleCommand(
                 readTimeout = 15_000
             }
 
-            // 下载图片到内存
-            val imageBytes = connection.getInputStream().use { it.readBytes() }
+            val contentLength = connection.contentLengthLong
+            val threshold = AnnouncementConfig.imageCompressionThreshold.toLong()
 
-            // 检查是否需要压缩
-            val finalBytes = if (imageBytes.size > AnnouncementConfig.imageCompressionThreshold) {
-                compressImage(imageBytes)
-            } else {
-                imageBytes
+            // 已知为小图时直接流式上传，避免整图读入内存
+            if (contentLength in 1..threshold) {
+                connection.getInputStream().use { stream ->
+                    stream.toExternalResource().use { resource ->
+                        return@withContext subject?.uploadImage(resource)
+                    }
+                }
             }
 
-            // 上传图片
-            ByteArrayInputStream(finalBytes).use { stream ->
-                stream.toExternalResource().use { resource ->
-                    subject?.uploadImage(resource)
+            val tempFile = kotlin.io.path.createTempFile(prefix = "announcement-image-", suffix = ".tmp").toFile()
+            try {
+                connection.getInputStream().use { input ->
+                    tempFile.outputStream().buffered().use { output ->
+                        input.copyTo(output)
+                    }
                 }
+
+                return@withContext if (tempFile.length() > threshold) {
+                    val compressedBytes = compressImageFromFile(tempFile)
+                    if (compressedBytes != null) {
+                        ByteArrayInputStream(compressedBytes).use { stream ->
+                            stream.toExternalResource().use { resource ->
+                                subject?.uploadImage(resource)
+                            }
+                        }
+                    } else {
+                        tempFile.inputStream().buffered().use { stream ->
+                            stream.toExternalResource().use { resource ->
+                                subject?.uploadImage(resource)
+                            }
+                        }
+                    }
+                } else {
+                    tempFile.inputStream().buffered().use { stream ->
+                        stream.toExternalResource().use { resource ->
+                            subject?.uploadImage(resource)
+                        }
+                    }
+                }
+            } finally {
+                tempFile.delete()
             }
         } catch (e: Exception) {
             null
@@ -251,16 +288,19 @@ object AnnouncementCommand : SimpleCommand(
     // 构建转发消息
     private suspend fun CommandSenderOnMessage<*>.buildForwardMessageFromContent(
         announcement: Announcement,
-        contentParts: List<ContentPart>
+        contentParts: List<ContentPart>,
+        includeHeader: Boolean = true
     ): ForwardMessage? {
         val currentBot = bot ?: return null
         val currentSubject = subject ?: return null
 
         return buildForwardMessage(currentSubject) {
-            // 添加标题节点
-            currentBot says "📢 ${announcement.attributes.subject}\n" +
-                "📅 ${formatDate(announcement.attributes.publishedAt)}\n" +
-                "━━━━━━━━━━━━━━"
+            if (includeHeader) {
+                // 添加标题节点
+                currentBot says "📢 ${announcement.attributes.subject}\n" +
+                    "📅 ${formatDate(announcement.attributes.publishedAt)}\n" +
+                    "━━━━━━━━━━━━━━"
+            }
 
             // 遍历内容部分
             for (part in contentParts) {
@@ -279,6 +319,36 @@ object AnnouncementCommand : SimpleCommand(
                 }
             }
         }
+    }
+
+
+    // 分批构建转发消息，避免一次构建过多节点导致内存峰值过高
+    private suspend fun CommandSenderOnMessage<*>.sendForwardMessagesInBatches(
+        announcement: Announcement,
+        contentParts: List<ContentPart>
+    ): Boolean {
+        val batchSize = AnnouncementConfig.forwardBatchParts.coerceAtLeast(1)
+        var start = 0
+        var isFirstBatch = true
+
+        while (start < contentParts.size) {
+            val end = minOf(start + batchSize, contentParts.size)
+            val forwardMsg = buildForwardMessageFromContent(
+                announcement = announcement,
+                contentParts = contentParts.subList(start, end),
+                includeHeader = isFirstBatch
+            ) ?: return false
+
+            sendMessage(forwardMsg)
+            isFirstBatch = false
+            start = end
+
+            if (start < contentParts.size) {
+                delay(AnnouncementConfig.sendDelayMs)
+            }
+        }
+
+        return true
     }
 
 
@@ -332,9 +402,7 @@ object AnnouncementCommand : SimpleCommand(
         // 如果启用转发消息模式且未强制使用分段模式
         if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
             try {
-                val forwardMsg = buildForwardMessageFromContent(announcement, textParts)
-                if (forwardMsg != null) {
-                    sendMessage(forwardMsg)
+                if (sendForwardMessagesInBatches(announcement, textParts)) {
                     return
                 }
             } catch (e: Exception) {
@@ -391,9 +459,7 @@ object AnnouncementCommand : SimpleCommand(
         // 如果启用转发消息模式且未强制使用分段模式
         if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
             try {
-                val forwardMsg = buildForwardMessageFromContent(announcement, imageParts)
-                if (forwardMsg != null) {
-                    sendMessage(forwardMsg)
+                if (sendForwardMessagesInBatches(announcement, imageParts)) {
                     return
                 }
             } catch (e: Exception) {
@@ -436,9 +502,7 @@ object AnnouncementCommand : SimpleCommand(
         // 如果启用转发消息模式且未强制使用分段模式
         if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
             try {
-                val forwardMsg = buildForwardMessageFromContent(announcement, contentParts)
-                if (forwardMsg != null) {
-                    sendMessage(forwardMsg)
+                if (sendForwardMessagesInBatches(announcement, contentParts)) {
                     return
                 }
             } catch (e: Exception) {

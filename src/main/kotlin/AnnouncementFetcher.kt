@@ -10,6 +10,7 @@ object AnnouncementFetcher {
 
     // 缓存 JSON 数据
     private var cachedJson: String? = null
+    private var cachedAnnouncements: List<Announcement>? = null
     private var cachedEtag: String? = null
     private var cachedLastModified: String? = null
 
@@ -68,12 +69,16 @@ object AnnouncementFetcher {
 
     // 根据 ID 查询公告
     suspend fun fetchAnnouncementById(id: Int): Announcement? {
-        if (cachedJson == null|| isContentUpdated()) {
+        if (cachedJson == null || isContentUpdated()) {
             cachedJson = downloadJson()
+            cachedAnnouncements = null
         }
 
-        // 使用 Json 实例解析 JSON 数据
-        val response = json.decodeFromString<AnnouncementsResponse>(cachedJson!!)
-        return response.data.firstOrNull { it.id == id }
+        // 仅在缓存失效时解析，避免重复解码带来的瞬时内存占用
+        if (cachedAnnouncements == null) {
+            cachedAnnouncements = json.decodeFromString<AnnouncementsResponse>(cachedJson!!).data
+        }
+
+        return cachedAnnouncements?.firstOrNull { it.id == id }
     }
 }
