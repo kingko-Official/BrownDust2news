@@ -1,11 +1,15 @@
-# mirai-console-plugin-BrownDust2
+# mirai-console-plugin-BrownDust2news
+
+---
 
 再也不用上官网看公告了
+
 ---
 
 # 初步实现获取公告图片功能，后续功能待开发
 
 ---
+
 ## 通过公告id获取公告内容并输出，推荐通过机器人获取dc群发布的更新消息，搭配使用
 指令示例
 ### 发送全部公告内容，图片在消息末尾输出
@@ -13,6 +17,4 @@
 - /announcement 4270 [tu]
 - /公告查询 4270 [tu]
 - /查询公告 4270 [tu]
-
-
 

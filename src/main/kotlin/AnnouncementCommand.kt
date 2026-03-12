@@ -1,108 +1,630 @@
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import net.mamoe.mirai.console.command.CommandSenderOnMessage
 import net.mamoe.mirai.console.command.SimpleCommand
-import net.mamoe.mirai.contact.Contact
+import net.mamoe.mirai.console.data.AutoSavePluginConfig
+import net.mamoe.mirai.console.data.ValueDescription
+import net.mamoe.mirai.console.data.value
+import net.mamoe.mirai.event.GlobalEventChannel
+import net.mamoe.mirai.event.Listener
+import net.mamoe.mirai.event.events.MessageEvent
 import net.mamoe.mirai.message.data.Image
-import net.mamoe.mirai.message.data.buildMessageChain
+import net.mamoe.mirai.message.data.PlainText
+import net.mamoe.mirai.message.data.messageChainOf
+import net.mamoe.mirai.message.data.ForwardMessage
+import net.mamoe.mirai.message.data.buildForwardMessage
 import net.mamoe.mirai.utils.ExternalResource.Companion.toExternalResource
-import org.jsoup.Jsoup // 用于解析 HTML 内容
+import org.jsoup.Jsoup
+import java.awt.Image as AwtImage
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import javax.imageio.ImageIO
+import javax.imageio.ImageWriteParam
+import javax.imageio.ImageWriter
 import java.net.URL
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+
+// 配置文件类
+object AnnouncementConfig : AutoSavePluginConfig("AnnouncementConfig") {
+    @ValueDescription("文本段落的最大长度")
+    val maxTextLength by value(800)
+
+    @ValueDescription("最大发送段数")
+    val maxSegments by value(10)
+
+    @ValueDescription("消息发送间隔(毫秒)")
+    val sendDelayMs by value(2000L)
+
+    @ValueDescription("图片发送延迟(毫秒)，建议比普通消息延迟更长")
+    val imageSendDelayMs by value(3000L)
+
+    @ValueDescription("图片压缩阈值(字节)，超过此大小将压缩")
+    val imageCompressionThreshold by value(5 * 1024 * 1024) // 5MB
+
+    @ValueDescription("压缩后图片的最大宽度或高度(像素)")
+    val maxImageDimension by value(2048)
+
+    @ValueDescription("JPEG压缩质量(0.0-1.0)")
+    val jpegQuality by value(0.85f)
+
+    @ValueDescription("保留原始HTML段落格式")
+    val preserveParagraphFormat by value(true)
+
+    @ValueDescription("是否启用继续发送功能")
+    val enableContinueFeature by value(true)
+
+    @ValueDescription("继续发送等待时间(毫秒)")
+    val continueWaitTimeMs by value(30000L)
+
+    @ValueDescription("是否使用转发消息模式发送公告（默认启用）")
+    val useForwardMessage by value(true)
+}
 
 object AnnouncementCommand : SimpleCommand(
     AnnouncementPlugin,
-    primaryName = "announcement", // 主命令
+    primaryName = "announcement",
     secondaryNames = arrayOf("查询公告", "公告查询"),
-    description = "查询指定公告 ID 的内容"
+    description = "查询指定公告内容"
 ) {
+    // 定义公告内容中所解析的消息部分
+    private sealed class ContentPart {
+        data class Text(val value: String) : ContentPart()
+        data class ImageUrl(val url: String) : ContentPart()
+    }
+
     @Handler
     suspend fun CommandSenderOnMessage<*>.handle(id: Int, type: String? = null) {
-        sendMessage("正在查询公告 ID 为 $id 的内容，请稍候...")
+        try {
+            val announcement = withTimeout(15_000) {
+                fetchAnnouncement(id)
+            }
+            if (announcement == null) {
+                sendMessage("🔍 未找到 ID 为 $id 的公告")
+                return
+            }
+            // 根据参数选择发送模式：
+            // "no"：只发文字
+            // "tu"：只发图片
+            // "split"：使用分段发送模式（原有模式）
+            // 其他或空：默认使用转发消息模式发送完整内容
+            when (type) {
+                "no" -> sendTextOnlyMessage(announcement, useSplitMode = type == "no")
+                "tu" -> sendImageOnlyMessage(announcement, useSplitMode = type == "tu")
+                "split" -> sendCombinedMessage(announcement, useSplitMode = true)
+                else -> sendCombinedMessage(announcement, useSplitMode = false)
+            }
+        } catch (e: TimeoutCancellationException) {
+            sendMessage("⏳ 操作超时，请稍后重试")
+        } catch (e: Exception) {
+            sendMessage("❌ 发生错误：${e.message?.take(60)}")
+        }
+    }
 
-        // 查询公告
-        val announcement = runBlocking { AnnouncementFetcher.fetchAnnouncementById(id) }
+    private suspend fun CommandSenderOnMessage<*>.fetchAnnouncement(id: Int): Announcement? {
+        sendMessage("🔍 正在查询公告 ID: $id...")
+        delay(800) // 模拟查询延时
+        return try {
+            AnnouncementFetcher.fetchAnnouncementById(id).also {
+                sendMessage("✅ 成功获取公告内容")
+                delay(300)
+            }
+        } catch (e: Exception) {
+            sendMessage("⚠️ 公告获取失败：${e.message?.take(50)}")
+            null
+        }
+    }
 
-        if (announcement != null) {
-            if (type == "tu") {
-                // 如果用户请求图片，只发送图片
-                sendImages(announcement)
-            } else {
-                // 默认处理：发送标题、内容和图片
-                sendTextAndImages(announcement)
+    // 解析 HTML 内容，提取<p>文本和<img>的src链接
+    private fun parseContent(rawContent: String?): List<ContentPart> {
+        if (rawContent.isNullOrBlank()) return emptyList()
+
+        return if (AnnouncementConfig.preserveParagraphFormat) {
+            // 保留HTML段落格式
+            Jsoup.parse(rawContent).run {
+                val results = mutableListOf<ContentPart>()
+                select("p, img").forEach { element ->
+                    when (element.tagName()) {
+                        "p" -> {
+                            val text = element.text().trim()
+                            if (text.isNotBlank()) {
+                                results.add(ContentPart.Text(text))
+                            }
+                        }
+                        "img" -> {
+                            val src = element.attr("src")
+                            if (src.isNotBlank()) {
+                                results.add(ContentPart.ImageUrl(src))
+                            }
+                        }
+                    }
+                }
+                results
             }
         } else {
-            sendMessage("未找到 ID 为 $id 的公告。请确认输入是否正确。")
+            // 原始解析方式
+            Jsoup.parse(rawContent).run {
+                select("p, img").mapNotNull { element ->
+                    when (element.tagName()) {
+                        "p" -> ContentPart.Text(element.text().trim())
+                        "img" -> element.attr("src").takeIf { it.isNotBlank() }?.let { ContentPart.ImageUrl(it) }
+                        else -> null
+                    }
+                }
+            }
         }
     }
 
-    // 发送公告的文本和图片
-    private suspend fun CommandSenderOnMessage<*>.sendTextAndImages(announcement: Announcement) {
-        val title = announcement.attributes.subject
-        val rawContent = announcement.attributes.NewContent
-        val publishDate = announcement.attributes.publishedAt
+    // 图片压缩处理
+    private fun compressImage(imageBytes: ByteArray): ByteArray {
+        return try {
+            val inputStream = ByteArrayInputStream(imageBytes)
+            val originalImage = ImageIO.read(inputStream) ?: return imageBytes
 
-        // 移除 HTML 标签但保留换行
-        val document = Jsoup.parse(rawContent ?: "无内容")
-        val paragraphs = document.select("p")
-        val plainContent = paragraphs.joinToString("\n\n") { it.wholeText() }
+            // 检查是否需要缩放
+            val width = originalImage.width
+            val height = originalImage.height
+            val maxDim = AnnouncementConfig.maxImageDimension
 
-        // 提取图片 URL
-        val imageUrls = document.select("img").map { it.attr("src") }
+            val needsResize = width > maxDim || height > maxDim
 
-        // 转换日期格式
-        val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+            val finalImage: BufferedImage = if (needsResize) {
+                // 计算缩放比例
+                val scale = minOf(maxDim.toFloat() / width, maxDim.toFloat() / height)
+                val newWidth = (width * scale).toInt()
+                val newHeight = (height * scale).toInt()
+
+                // 创建缩放后的图片
+                val scaledImage = BufferedImage(newWidth, newHeight, BufferedImage.TYPE_INT_RGB)
+                val graphics = scaledImage.createGraphics()
+                graphics.drawImage(
+                    originalImage.getScaledInstance(newWidth, newHeight, AwtImage.SCALE_SMOOTH),
+                    0, 0, null
+                )
+                graphics.dispose()
+                scaledImage
+            } else {
+                // 如果不需要缩放，转换为RGB格式以便压缩
+                val rgbImage = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+                val graphics = rgbImage.createGraphics()
+                graphics.drawImage(originalImage, 0, 0, null)
+                graphics.dispose()
+                rgbImage
+            }
+
+            // 压缩为JPEG
+            val outputStream = ByteArrayOutputStream()
+            val writers = ImageIO.getImageWritersByFormatName("jpg")
+            if (!writers.hasNext()) return imageBytes
+
+            val writer: ImageWriter = writers.next()
+            val writeParam = writer.defaultWriteParam
+            writeParam.compressionMode = ImageWriteParam.MODE_EXPLICIT
+            writeParam.compressionQuality = AnnouncementConfig.jpegQuality
+
+            ImageIO.createImageOutputStream(outputStream).use { ios ->
+                writer.output = ios
+                writer.write(null, javax.imageio.IIOImage(finalImage, null, null), writeParam)
+                writer.dispose()
+            }
+
+            outputStream.toByteArray()
+        } catch (e: Exception) {
+            // 如果压缩失败，返回原始字节
+            imageBytes
+        }
+    }
+
+    // 图片下载处理
+    private suspend fun CommandSenderOnMessage<*>.downloadImage(imageUrl: String): Image? = withContext(Dispatchers.IO) {
+        try {
+            val connection = URL(imageUrl).openConnection().apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+            }
+
+            // 下载图片到内存
+            val imageBytes = connection.getInputStream().use { it.readBytes() }
+
+            // 检查是否需要压缩
+            val finalBytes = if (imageBytes.size > AnnouncementConfig.imageCompressionThreshold) {
+                compressImage(imageBytes)
+            } else {
+                imageBytes
+            }
+
+            // 上传图片
+            ByteArrayInputStream(finalBytes).use { stream ->
+                stream.toExternalResource().use { resource ->
+                    subject?.uploadImage(resource)
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // 构建转发消息
+    private suspend fun CommandSenderOnMessage<*>.buildForwardMessageFromContent(
+        announcement: Announcement,
+        contentParts: List<ContentPart>
+    ): ForwardMessage? {
+        val currentBot = bot ?: return null
+        val currentSubject = subject ?: return null
+
+        return buildForwardMessage(currentSubject) {
+            // 添加标题节点
+            currentBot says "📢 ${announcement.attributes.subject}\n" +
+                "📅 ${formatDate(announcement.attributes.publishedAt)}\n" +
+                "━━━━━━━━━━━━━━"
+
+            // 遍历内容部分
+            for (part in contentParts) {
+                when (part) {
+                    is ContentPart.Text -> {
+                        currentBot says part.value
+                    }
+                    is ContentPart.ImageUrl -> {
+                        val image = downloadImage(part.url)
+                        if (image != null) {
+                            currentBot says image
+                        } else {
+                            currentBot says "[图片加载失败]"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+    // 估算内容将发送的段数
+    private fun estimateContentSegments(parts: List<ContentPart>): Int {
+        var segments = 0
+        var currentTextLength = 0
+
+        for (part in parts) {
+            when (part) {
+                is ContentPart.Text -> {
+                    val textLength = part.value.length
+                    if (currentTextLength + textLength > AnnouncementConfig.maxTextLength) {
+                        // 当前文本段已满，开始新段
+                        if (currentTextLength > 0) {
+                            segments++
+                        }
+                        currentTextLength = textLength
+                    } else {
+                        currentTextLength += textLength
+                    }
+                }
+                is ContentPart.ImageUrl -> {
+                    // 图片前如果有文本，先发送文本
+                    if (currentTextLength > 0) {
+                        segments++
+                        currentTextLength = 0
+                    }
+                    // 每张图片算一段
+                    segments++
+                }
+            }
+        }
+
+        // 最后如果还有未计数的文本
+        if (currentTextLength > 0) {
+            segments++
+        }
+
+        return segments
+    }
+
+    // 仅发送文字部分（分段处理）
+    private suspend fun CommandSenderOnMessage<*>.sendTextOnlyMessage(
+        announcement: Announcement,
+        useSplitMode: Boolean = false
+    ) {
+        val textParts = parseContent(announcement.attributes.NewContent)
+            .filterIsInstance<ContentPart.Text>()
+
+        // 如果启用转发消息模式且未强制使用分段模式
+        if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
+            try {
+                val forwardMsg = buildForwardMessageFromContent(announcement, textParts)
+                if (forwardMsg != null) {
+                    sendMessage(forwardMsg)
+                    return
+                }
+            } catch (e: Exception) {
+                sendMessage("⚠️ 转发消息构建失败，切换为分段发送模式")
+            }
+        }
+
+        // 使用分段发送逻辑（保留原有代码）
+        // 发送前检测内容量
+        if (AnnouncementConfig.enableContinueFeature) {
+            val estimatedSegments = estimateContentSegments(textParts)
+            if (estimatedSegments > AnnouncementConfig.maxSegments) {
+                sendMessage("📊 检测到公告内容较多（预计 $estimatedSegments 段文本），是否继续发送？请在${AnnouncementConfig.continueWaitTimeMs / 1000}秒内回复【继续】")
+                if (!awaitUserContinue()) {
+                    sendMessage("⚠️ 已取消发送")
+                    return
+                }
+            }
+        }
+
+        // 使用新的发送方法处理文本
+        sendContentWithContinueSupport(textParts) { parts, startIndex, endIndex ->
+            val text = StringBuilder().apply {
+                if (startIndex == 0) {
+                    // 仅在第一段添加标题和时间
+                    append("📢 标题: ${announcement.attributes.subject}\n")
+                    append("📅 时间: ${formatDate(announcement.attributes.publishedAt)}\n")
+                    append("----------------\n")
+                }
+
+                // 添加文本段落
+                parts.subList(startIndex, endIndex).forEach { part ->
+                    append((part as ContentPart.Text).value).append("\n\n")
+                }
+            }
+
+            messageChainOf(PlainText(text.toString().trim()))
+        }
+    }
+
+    // 仅发送图片部分（逐张发送）
+    private suspend fun CommandSenderOnMessage<*>.sendImageOnlyMessage(
+        announcement: Announcement,
+        useSplitMode: Boolean = false
+    ) {
+        val imageParts = parseContent(announcement.attributes.NewContent)
+            .filterIsInstance<ContentPart.ImageUrl>()
+
+        if (imageParts.isEmpty()) {
+            sendMessage("⚠️ 公告未包含图片")
+            return
+        }
+
+        // 如果启用转发消息模式且未强制使用分段模式
+        if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
+            try {
+                val forwardMsg = buildForwardMessageFromContent(announcement, imageParts)
+                if (forwardMsg != null) {
+                    sendMessage(forwardMsg)
+                    return
+                }
+            } catch (e: Exception) {
+                sendMessage("⚠️ 转发消息构建失败，切换为分段发送模式")
+            }
+        }
+
+        // 使用分段发送逻辑（保留原有代码）
+        sendMessage("📸 共发现 ${imageParts.size} 张图片，开始逐张发送...")
+
+        // 发送前检测内容量
+        if (AnnouncementConfig.enableContinueFeature && imageParts.size > AnnouncementConfig.maxSegments) {
+            sendMessage("📊 检测到图片数量较多（共 ${imageParts.size} 张），是否继续发送？请在${AnnouncementConfig.continueWaitTimeMs / 1000}秒内回复【继续】")
+            if (!awaitUserContinue()) {
+                sendMessage("⚠️ 已取消发送")
+                return
+            }
+        }
+
+        // 使用新的发送方法处理图片
+        sendContentWithContinueSupport(imageParts) { parts, startIndex, endIndex ->
+            val part = parts[startIndex] as ContentPart.ImageUrl
+            val image = downloadImage(part.url)
+
+            if (image != null) {
+                messageChainOf(PlainText("📦 图片 ${startIndex + 1}/${parts.size}\n"), image)
+            } else {
+                messageChainOf(PlainText("📦 图片 ${startIndex + 1}/${parts.size} [加载失败]"))
+            }
+        }
+    }
+
+    // 同时发送文字和图片，保持原始顺序
+    private suspend fun CommandSenderOnMessage<*>.sendCombinedMessage(
+        announcement: Announcement,
+        useSplitMode: Boolean = false
+    ) {
+        val contentParts = parseContent(announcement.attributes.NewContent)
+
+        // 如果启用转发消息模式且未强制使用分段模式
+        if (AnnouncementConfig.useForwardMessage && !useSplitMode) {
+            try {
+                val forwardMsg = buildForwardMessageFromContent(announcement, contentParts)
+                if (forwardMsg != null) {
+                    sendMessage(forwardMsg)
+                    return
+                }
+            } catch (e: Exception) {
+                sendMessage("⚠️ 转发消息构建失败，切换为分段发送模式")
+            }
+        }
+
+        // 使用分段发送逻辑（保留原有代码）
+        // 发送前检测内容量
+        if (AnnouncementConfig.enableContinueFeature) {
+            val estimatedSegments = estimateContentSegments(contentParts)
+            if (estimatedSegments > AnnouncementConfig.maxSegments) {
+                sendMessage("📊 检测到公告内容较多（预计 $estimatedSegments 段），是否继续发送？请在${AnnouncementConfig.continueWaitTimeMs / 1000}秒内回复【继续】")
+                if (!awaitUserContinue()) {
+                    sendMessage("⚠️ 已取消发送")
+                    return
+                }
+            }
+        }
+
+        // 使用更复杂的逻辑进行组合发送
+        var index = 0
+        var sentSegments = 0
+        var shouldContinue = true
+
+        while (index < contentParts.size && sentSegments < AnnouncementConfig.maxSegments && shouldContinue) {
+            when (val part = contentParts[index]) {
+                is ContentPart.Text -> {
+                    val textBuffer = StringBuilder()
+                    if (index == 0) {
+                        // 在第一段添加标题和时间
+                        textBuffer.append("📢 标题: ${announcement.attributes.subject}\n")
+                        textBuffer.append("📅 时间: ${formatDate(announcement.attributes.publishedAt)}\n")
+                        textBuffer.append("----------------\n")
+                    }
+
+                    // 尝试收集连续的文本
+                    var textIndex = index
+                    while (textIndex < contentParts.size &&
+                        contentParts[textIndex] is ContentPart.Text &&
+                        textBuffer.length + (contentParts[textIndex] as ContentPart.Text).value.length <= AnnouncementConfig.maxTextLength) {
+                        textBuffer.append((contentParts[textIndex] as ContentPart.Text).value).append("\n\n")
+                        textIndex++
+                    }
+
+                    // 发送收集的文本
+                    sendMessage(messageChainOf(PlainText(textBuffer.toString().trim())))
+                    sentSegments++
+                    delay(AnnouncementConfig.sendDelayMs) // 添加延迟
+
+                    // 更新索引
+                    index = textIndex
+
+                    // 检查是否需要继续
+                    if (sentSegments >= AnnouncementConfig.maxSegments && index < contentParts.size) {
+                        shouldContinue = awaitUserContinue()
+                        if (shouldContinue) sentSegments = 0
+                    }
+                }
+
+                is ContentPart.ImageUrl -> {
+                    // 发送单个图片
+                    val image = downloadImage(part.url)
+                    if (image != null) {
+                        sendMessage(messageChainOf(PlainText("📦 图片 ${sentSegments + 1}\n"), image))
+                    } else {
+                        sendMessage(messageChainOf(PlainText("📦 图片 [加载失败]")))
+                    }
+                    sentSegments++
+                    index++
+                    delay(AnnouncementConfig.imageSendDelayMs) // 使用更长的图片延迟
+
+                    // 检查是否需要继续
+                    if (sentSegments >= AnnouncementConfig.maxSegments && index < contentParts.size) {
+                        shouldContinue = awaitUserContinue()
+                        if (shouldContinue) sentSegments = 0
+                    }
+                }
+            }
+        }
+
+        if (index < contentParts.size && !shouldContinue) {
+            sendMessage("⚠️ 内容过长，已停止发送剩余部分")
+        }
+    }
+
+    // 通用的内容发送方法，支持继续功能
+    private suspend fun <T : ContentPart> CommandSenderOnMessage<*>.sendContentWithContinueSupport(
+        parts: List<T>,
+        messageBuilder: suspend (List<T>, Int, Int) -> net.mamoe.mirai.message.data.MessageChain
+    ) {
+        if (parts.isEmpty()) {
+            sendMessage("⚠️ 没有可发送的内容")
+            return
+        }
+
+        var index = 0
+        var sentSegments = 0
+
+        while (index < parts.size) {
+            // 确定本次发送的内容范围
+            val endIndex = if (parts[index] is ContentPart.Text) {
+                // 文本类型，尝试打包多段
+                var tempIndex = index + 1
+                var totalLength = (parts[index] as ContentPart.Text).value.length
+
+                while (tempIndex < parts.size &&
+                    parts[tempIndex] is ContentPart.Text &&
+                    totalLength + (parts[tempIndex] as ContentPart.Text).value.length <= AnnouncementConfig.maxTextLength) {
+                    totalLength += (parts[tempIndex] as ContentPart.Text).value.length
+                    tempIndex++
+                }
+
+                tempIndex
+            } else {
+                // 图片类型，每次只发一张
+                index + 1
+            }
+
+            // 构建并发送消息
+            val message = messageBuilder(parts, index, endIndex)
+            sendMessage(message)
+            sentSegments++
+
+            // 更新索引
+            index = endIndex
+
+            // 根据消息类型添加不同的延迟
+            if (parts[endIndex - 1] is ContentPart.ImageUrl) {
+                delay(AnnouncementConfig.imageSendDelayMs)
+            } else {
+                delay(AnnouncementConfig.sendDelayMs)
+            }
+
+            // 检查是否达到段数限制，是否启用继续功能
+            if (sentSegments >= AnnouncementConfig.maxSegments && index < parts.size && AnnouncementConfig.enableContinueFeature) {
+                val shouldContinue = awaitUserContinue()
+                if (shouldContinue) {
+                    sentSegments = 0 // 重置计数器
+                } else {
+                    sendMessage("⚠️ 已停止发送剩余内容")
+                    break
+                }
+            }
+        }
+    }
+
+    // 重写继续发送功能 - 修复竞态条件
+    private suspend fun CommandSenderOnMessage<*>.awaitUserContinue(): Boolean {
+        sendMessage(
+            "⚠️ 内容较长，还有更多内容。" +
+                "请在 ${AnnouncementConfig.continueWaitTimeMs / 1000} 秒内发送【继续】查看剩余部分..."
+        )
+
+        val senderId = (this as? net.mamoe.mirai.console.command.UserCommandSender)
+            ?.user?.id ?: return false
+
+        return withTimeoutOrNull(AnnouncementConfig.continueWaitTimeMs) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                lateinit var listener: Listener<MessageEvent>
+
+                listener = GlobalEventChannel.subscribeAlways<MessageEvent> { event ->
+                    if (
+                        event.sender.id == senderId &&
+                        event.message.contentToString().trim() == "继续"
+                    ) {
+                        listener.cancel()
+                        if (cont.isActive) {
+                            cont.resume(true)
+                        }
+                    }
+                }
+
+                cont.invokeOnCancellation {
+                    listener.cancel()
+                }
+            }
+        } ?: false
+
+    }
+
+
+    private fun formatDate(isoDate: String): String {
+        val instant = Instant.parse(isoDate)
+        return DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
             .withZone(ZoneId.systemDefault())
-        val formattedDate = formatter.format(Instant.parse(publishDate))
-
-        // 构建消息链
-        val messageChain = buildMessageChain {
-            +("标题: $title\n")
-            +("内容: \n$plainContent\n")
-            +("发布日期: $formattedDate\n")
-
-            // 添加图片
-            for (imageUrl in imageUrls) {
-                try {
-                    val inputStream: InputStream = URL(imageUrl).openStream()
-                    val externalResource = inputStream.toExternalResource()
-                    val image = subject?.uploadImage(externalResource)
-                    +image!!
-                    externalResource.close()
-                } catch (e: Exception) {
-                    +("无法加载图片: $imageUrl")
-                }
-            }
-        }
-
-        // 发送消息
-        sendMessage(messageChain)
-    }
-
-    // 只发送公告中的图片
-    private suspend fun CommandSenderOnMessage<*>.sendImages(announcement: Announcement) {
-        val rawContent = announcement.attributes.NewContent
-        // 使用 Jsoup 解析 HTML 内容，提取图片 URL
-        val document = Jsoup.parse(rawContent ?: "无内容")
-        val imageUrls = document.select("img").map { it.attr("src") }
-
-        // 发送图片
-        val messageChain = buildMessageChain {
-            for (imageUrl in imageUrls) {
-                try {
-                    val inputStream: InputStream = URL(imageUrl).openStream()
-                    val externalResource = inputStream.toExternalResource()
-                    val image = subject?.uploadImage(externalResource)
-                    +image!!
-                    externalResource.close()
-                } catch (e: Exception) {
-                    +("无法加载图片: $imageUrl")
-                }
-            }
-        }
-
-        sendMessage(messageChain)
+            .format(instant)
     }
 }
